@@ -106,7 +106,6 @@ export interface PendingSendEntryState {
 
 interface PendingSendStop {
   method?: AgentStopMethod
-  stoppedTurnId?: TurnId
 }
 
 export interface PendingSentAttachment {
@@ -252,18 +251,6 @@ function markTurnMessages(
   mark: AskMark
 ): void {
   for (const turn of turns) turn.message = withAsksMarked(turn.message, mark)
-}
-
-function retiredAmong(
-  askIds: readonly string[],
-  retired: ReadonlyMap<string, AskUserResolution>
-): [string, AskUserResolution][] {
-  return askIds.flatMap((askId) => {
-    const resolution = retired.get(askId)
-    return resolution
-      ? [[askId, resolution] as [string, AskUserResolution]]
-      : []
-  })
 }
 
 function pendingAskIdsOf(message: AssistantMessage): string[] {
@@ -962,11 +949,10 @@ export const useAgentConversationStore = defineStore(
       return askIds
     }
 
-    function restoreAsks(askIds: readonly string[], owner?: string): void {
+    function restoreAsks(askIds: readonly string[], owner: string): void {
       if (askIds.length === 0) return
-      const key = threadKey(owner)
       const mark = { askIds, dismissed: false }
-      if (key === threadKey()) {
+      if (owner === threadKey()) {
         messages.value = messages.value.map((message) =>
           withAsksMarked(message, mark)
         )
@@ -975,20 +961,18 @@ export const useAgentConversationStore = defineStore(
           mark
         )
       }
-      const background = [...backgroundTurns.values()].filter(
-        (entry) => entry.threadId === key
-      )
       markTransports(
-        background.map((entry) => entry.transport),
+        [...backgroundTurns.values()]
+          .filter((entry) => entry.threadId === owner)
+          .map((entry) => entry.transport),
         mark
       )
-      background.forEach(refreshBackgroundAskIds)
-      markTurnMessages(knownChats.get(key)?.localTurns ?? [], mark)
-      for (const [askId, resolution] of retiredAmong(
-        askIds,
-        retiredAsksFor(key)
-      ))
-        retireAsk(askId, resolution, key)
+      markTurnMessages(knownChats.get(owner)?.localTurns ?? [], mark)
+      const retired = retiredAsksFor(owner)
+      for (const askId of askIds) {
+        const resolution = retired.get(askId)
+        if (resolution) retireAsk(askId, resolution, owner)
+      }
     }
 
     const retiredAsks = new Map<string, Map<string, AskUserResolution>>()
@@ -1387,17 +1371,13 @@ export const useAgentConversationStore = defineStore(
 
     function markPendingSendStopped(
       origin: PendingSendOrigin,
-      method?: PendingSendStop['method'],
-      stoppedTurnId?: TurnId
+      method?: PendingSendStop['method']
     ): boolean {
       let marked = false
       for (const [id, send] of pendingSends) {
         if (send.status !== 'sending' || !originsEqual(send.origin, origin))
           continue
-        pendingSends.set(id, {
-          ...send,
-          stopRequested: { method, stoppedTurnId }
-        })
+        pendingSends.set(id, { ...send, stopRequested: { method } })
         marked = true
       }
       return marked

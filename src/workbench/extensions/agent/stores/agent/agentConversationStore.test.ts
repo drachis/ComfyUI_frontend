@@ -3472,6 +3472,63 @@ describe('useAgentConversationStore', () => {
       )
     })
 
+    it('reopens a dismissed card on a settled turn still waiting for the canvas', () => {
+      const store = useAgentConversationStore()
+      const workflowId = 'f2b4c6d8-1a3e-4b5c-9d7e-0f1a2b3c4d5e'
+      store.setThreadId('th')
+      store.setCanvasSyncGate(() => 'awaiting')
+      store.startTurn(T1)
+      store.ingest(
+        toolCall('t1', 'add_node', 'success', {
+          workflow_id: workflowId,
+          op_ids: ['op-add']
+        })
+      )
+      store.ingest(runApproval('t1', 'turn-1:call-1'))
+      const askIds = store.dismissActiveAsks()
+      store.ingest(done('t1'))
+
+      store.restoreAsks(askIds, 'th')
+      store.notifyCanvasCaughtUp(
+        liveCanvasEvidence(workflowId.toUpperCase(), ['op-add'])
+      )
+
+      const card = store.messages[0].parts.find(
+        (part) => part.type === 'runApproval'
+      )
+      expect(card).toBeDefined()
+      expect(card).not.toMatchObject({ dismissed: true })
+    })
+
+    it('reopens a dismissed card kept in a known chat the user left', () => {
+      const store = useAgentConversationStore()
+      store.setThreadId('th')
+      store.recordUser(T1, 'Run it')
+      store.startTurn(T1)
+      store.recordAcceptedTurn({
+        threadId: 'th',
+        turnId: T1,
+        createdHere: true,
+        workflowId: 'wf-1',
+        text: 'Run it'
+      })
+      store.ingest(runApproval('t1', 'turn-1:call-1'))
+      const askIds = store.dismissActiveAsks()
+      store.ingest(done('t1'))
+      store.setThreadId('th-other')
+      store.hydrate([])
+
+      store.restoreAsks(askIds, 'th')
+      store.setThreadId('th')
+
+      expect(store.hydrateKnownChat('th')).toBe(true)
+      const card = store.messages
+        .flatMap((message) => message.parts)
+        .find((part) => part.type === 'runApproval')
+      expect(card).toBeDefined()
+      expect(card).not.toMatchObject({ dismissed: true })
+    })
+
     it('offers no Send over a credits pause card', () => {
       const store = useAgentConversationStore()
       store.setThreadId('th')
@@ -3525,7 +3582,7 @@ describe('useAgentConversationStore', () => {
       store.retireAsk('turn-1:call-2', answered)
       store.retireAsk('turn-1:call-4', answered)
 
-      store.restoreAsks(askIds)
+      store.restoreAsks(askIds, 'th')
 
       const card = (askId: string) =>
         store.messages[0].parts.find(
@@ -4285,7 +4342,7 @@ describe('useAgentConversationStore', () => {
         { path: 'workflows/a.json', awaitingApproval: false }
       ])
 
-      store.restoreAsks(askIds)
+      store.restoreAsks(askIds, 'th')
       expect(store.turnTabs).toEqual([
         { path: 'workflows/a.json', awaitingApproval: true }
       ])

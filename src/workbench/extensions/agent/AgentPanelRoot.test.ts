@@ -11491,6 +11491,43 @@ describe('AgentPanelRoot sending while a run card waits', () => {
     )
     expect(fetchRequests({ method: 'POST', url: /\/messages/ })).toHaveLength(1)
   })
+
+  it('queues a message sent while the reload after a refusal is still running', async () => {
+    let answerReload = () => {}
+    respondToFetch({}, () => json(200, {}))
+    respondToFetch({ method: 'POST', url: /\/messages/ }, () =>
+      json(409, {
+        error: 'a turn is already in progress for this thread',
+        type: 'TURN_IN_PROGRESS',
+        active_message_id: 'turn-approval'
+      })
+    )
+    respondToFetch(
+      { method: 'GET', url: /\/messages/ },
+      () =>
+        new Promise<Response>((resolve) => {
+          answerReload = () => resolve(json(200, []))
+        })
+    )
+    showRunCard()
+    await typeInComposer('make it red instead')
+    await userEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await vi.waitFor(() =>
+      expect(fetchRequests({ method: 'GET', url: /\/messages/ })).toHaveLength(
+        1
+      )
+    )
+
+    await typeInComposer('make it blue instead')
+    await userEvent.click(screen.getByRole('button', { name: 'Send' }))
+
+    await vi.waitFor(() =>
+      expect(useAgentPromptQueueStore().items.map((item) => item.text)).toEqual(
+        ['make it blue instead']
+      )
+    )
+    answerReload()
+  })
 })
 
 describe('AgentPanelRoot approval answer telemetry', () => {
