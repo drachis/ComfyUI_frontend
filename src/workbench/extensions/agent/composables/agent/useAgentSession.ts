@@ -542,6 +542,13 @@ function disownsWorkflow(error: unknown): boolean {
   )
 }
 
+function turnAlreadyEnded(error: unknown): boolean {
+  return (
+    error instanceof AgentApiError &&
+    (error.status === 409 || error.status === 404)
+  )
+}
+
 function refusedBeforeAcceptance(error: unknown): boolean {
   if (!(error instanceof AgentApiError)) return false
   if (parseAdmissionError(error) !== undefined) return true
@@ -3285,7 +3292,8 @@ export function useAgentSession(deps: AgentSessionDeps) {
 
   async function handleStopFailure(
     error: unknown,
-    turnId: TurnId
+    turnId: TurnId,
+    endedBySend = false
   ): Promise<void> {
     if (abandonedStop(turnId)) {
       releaseStoppingPhase(turnId)
@@ -3312,21 +3320,27 @@ export function useAgentSession(deps: AgentSessionDeps) {
     // `ready`, the only route to an editable prompt.
     if (status === 409) return
     releaseStoppingPhase(turnId)
+    if (endedBySend) return
     reportStopFailure(
       error,
       status === undefined ? true : isRetryableRequestFailure(error, false)
     )
   }
 
+  let stopCountedForEndedTurn: TurnId | null = null
+
   async function stopTurn(method?: AgentStopMethod): Promise<void> {
-    conversationStore.markPendingSendStopped(
+    const sendInFlight = conversationStore.markPendingSendStopped(
       conversationStore.currentOrigin(),
       conversationStore.activeTurnId === null ? method : undefined
     )
-    await stopActiveTurn(method)
+    await stopActiveTurn(method, sendInFlight)
   }
 
-  async function stopActiveTurn(method?: AgentStopMethod): Promise<void> {
+  async function stopActiveTurn(
+    method?: AgentStopMethod,
+    sendInFlight = false
+  ): Promise<void> {
     const threadId = conversationStore.threadId
     const turnId = conversationStore.activeTurnId
     if (threadId === null || turnId === null) return
@@ -3340,7 +3354,12 @@ export function useAgentSession(deps: AgentSessionDeps) {
       await rest.cancelMessage(threadId, turnId)
       trackCommittedStop(stopMetadata)
     } catch (error) {
-      await handleStopFailure(error, turnId)
+      const endedBySend = sendInFlight && turnAlreadyEnded(error)
+      if (endedBySend && stopCountedForEndedTurn !== turnId) {
+        stopCountedForEndedTurn = turnId
+        trackCommittedStop(stopMetadata)
+      }
+      await handleStopFailure(error, turnId, endedBySend)
     }
   }
 

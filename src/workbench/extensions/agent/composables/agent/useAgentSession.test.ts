@@ -4191,6 +4191,38 @@ describe('useAgentSession (v1 composition root)', () => {
       expect(stopClickTurns()).toEqual(['msg-1'])
     })
 
+    it.for([
+      { status: 409, error: 'turn is not running' },
+      { status: 404, error: 'turn is no longer running' }
+    ])(
+      'counts a Stop once when the agent already ended the turn for the send ($status)',
+      async ({ status, error }) => {
+        const stopDuringPost = vi.fn<() => Promise<void>>()
+        const { session, rest } = await parkedOnApproval({
+          postMessage: replacementPostWithStop(stopDuringPost)
+        })
+        vi.mocked(rest.cancelMessage).mockImplementation(
+          async (_threadId, turnId) => {
+            if (turnId === 'msg-1')
+              throw new AgentApiError(error, status, { error })
+            return { status: 'cancelling' }
+          }
+        )
+        stopDuringPost.mockImplementation(async () => {
+          await session.stopTurn('button')
+          await session.stopTurn('button')
+        })
+
+        expect(await sendOverCard(session, 'actually, do this instead')).toBe(
+          true
+        )
+        await new Promise<void>((resolve) => setTimeout(resolve, 0))
+
+        expect(stopClickTurns()).toEqual(['msg-1'])
+        expect(session.notices.value).toEqual([])
+      }
+    )
+
     it('does not count a Stop whose cancel fails', async () => {
       const stopDuringPost = vi.fn<() => Promise<void>>()
       const { session, rest } = await parkedOnApproval({
