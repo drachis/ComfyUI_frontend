@@ -4198,7 +4198,7 @@ describe('useAgentSession (v1 composition root)', () => {
       'counts a Stop once when the agent already ended the turn for the send ($status)',
       async ({ status, error }) => {
         const stopDuringPost = vi.fn<() => Promise<void>>()
-        const { session, rest, emit } = await parkedOnApproval({
+        const { session, rest } = await parkedOnApproval({
           postMessage: replacementPostWithStop(stopDuringPost)
         })
         vi.mocked(rest.cancelMessage).mockImplementation(
@@ -4220,9 +4220,41 @@ describe('useAgentSession (v1 composition root)', () => {
 
         expect(stopClickTurns()).toEqual(['msg-1'])
         expect(session.notices.value).toEqual([])
-        emit(done('msg-1'))
       }
     )
+
+    it('counts a Stop once when a second click is answered after the turn is done', async () => {
+      let refuseSecond = () => {}
+      const stopDuringPost = vi.fn<() => Promise<void>>()
+      const { session, rest, emit } = await parkedOnApproval({
+        postMessage: replacementPostWithStop(stopDuringPost)
+      })
+      const ended = () =>
+        new AgentApiError('turn is no longer running', 404, {
+          error: 'turn is no longer running'
+        })
+      vi.mocked(rest.cancelMessage)
+        .mockRejectedValueOnce(ended())
+        .mockImplementationOnce(
+          () =>
+            new Promise<AgentCancelAccepted>((_resolve, reject) => {
+              refuseSecond = () => reject(ended())
+            })
+        )
+      stopDuringPost.mockImplementation(async () => {
+        await session.stopTurn('button')
+        const second = session.stopTurn('button')
+        emit(done('msg-1'))
+        refuseSecond()
+        await second
+      })
+
+      expect(await sendOverCard(session, 'actually, do this instead')).toBe(
+        true
+      )
+
+      expect(stopClickTurns()).toEqual(['msg-1'])
+    })
 
     const cancelRefusing = (refusedTurns: string[], status: 404 | 409) =>
       vi.fn(async (_threadId: string, turnId: string) => {
@@ -4235,7 +4267,7 @@ describe('useAgentSession (v1 composition root)', () => {
 
     it('counts a Stop once across a panel remount when the agent already ended the turn', async () => {
       const stopDuringPost = vi.fn<() => Promise<void>>()
-      const { session, rest, emit } = await parkedOnApproval({
+      const { session, rest } = await parkedOnApproval({
         postMessage: replacementPostWithStop(stopDuringPost),
         cancelMessage: cancelRefusing(['msg-1'], 404)
       })
@@ -4252,7 +4284,6 @@ describe('useAgentSession (v1 composition root)', () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0))
 
       expect(stopClickTurns()).toEqual(['msg-1'])
-      emit(done('msg-1'))
     })
 
     it('counts each chat once when Stop goes from one chat to another and back', async () => {
@@ -4293,8 +4324,6 @@ describe('useAgentSession (v1 composition root)', () => {
       acceptA({ thread_id: 'th-1', message_id: 'msg-2' })
       acceptB({ thread_id: 'th-2', message_id: 'msg-b2' })
       await Promise.all([sentA, sentB])
-      emit(done('msg-1'))
-      emit(doneIn('th-2', 'msg-b'))
     })
 
     it('does not count a Stop whose cancel fails', async () => {

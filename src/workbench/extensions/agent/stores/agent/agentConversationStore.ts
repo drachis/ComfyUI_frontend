@@ -1369,6 +1369,14 @@ export const useAgentConversationStore = defineStore(
       return updated
     }
 
+    const stopCountedTurns = new Set<TurnId>()
+
+    function markStopCounted(turnId: TurnId): boolean {
+      if (stopCountedTurns.has(turnId)) return false
+      stopCountedTurns.add(turnId)
+      return true
+    }
+
     function markPendingSendStopped(
       origin: PendingSendOrigin,
       method?: PendingSendStop['method']
@@ -3570,6 +3578,7 @@ export const useAgentConversationStore = defineStore(
       failPendingSend,
       retryPendingSend,
       markPendingSendStopped,
+      markStopCounted,
       takePendingSend,
       bindCertainBlankChatFailures,
       getPendingSend,
