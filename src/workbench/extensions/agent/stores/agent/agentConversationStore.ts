@@ -240,6 +240,32 @@ function withAsksMarked<T extends Pick<AssistantMessage, 'parts'>>(
   return parts === message.parts ? message : { ...message, parts }
 }
 
+function markTransports(
+  transports: Iterable<AgentEventTransport | undefined>,
+  mark: AskMark
+): void {
+  for (const transport of transports) transport?.markAsks(mark)
+}
+
+function markTurnMessages(
+  turns: readonly { message: AssistantMessage }[],
+  mark: AskMark
+): void {
+  for (const turn of turns) turn.message = withAsksMarked(turn.message, mark)
+}
+
+function retiredAmong(
+  askIds: readonly string[],
+  retired: ReadonlyMap<string, AskUserResolution>
+): [string, AskUserResolution][] {
+  return askIds.flatMap((askId) => {
+    const resolution = retired.get(askId)
+    return resolution
+      ? [[askId, resolution] as [string, AskUserResolution]]
+      : []
+  })
+}
+
 function pendingAskIdsOf(message: AssistantMessage): string[] {
   return message.parts.flatMap((part) =>
     isPendingAskPart(part) ? [part.askId] : []
@@ -944,22 +970,25 @@ export const useAgentConversationStore = defineStore(
         messages.value = messages.value.map((message) =>
           withAsksMarked(message, mark)
         )
-        activeSlot.value?.transport.markAsks(mark)
-        for (const settledTransport of settledActiveTransports)
-          settledTransport.markAsks(mark)
+        markTransports(
+          [activeSlot.value?.transport, ...settledActiveTransports],
+          mark
+        )
       }
-      for (const entry of backgroundTurns.values())
-        if (entry.threadId === key) {
-          entry.transport.markAsks(mark)
-          refreshBackgroundAskIds(entry)
-        }
-      for (const turn of knownChats.get(key)?.localTurns ?? [])
-        turn.message = withAsksMarked(turn.message, mark)
-      const retired = retiredAsksFor(key)
-      for (const askId of askIds) {
-        const resolution = retired.get(askId)
-        if (resolution) retireAsk(askId, resolution, key)
-      }
+      const background = [...backgroundTurns.values()].filter(
+        (entry) => entry.threadId === key
+      )
+      markTransports(
+        background.map((entry) => entry.transport),
+        mark
+      )
+      background.forEach(refreshBackgroundAskIds)
+      markTurnMessages(knownChats.get(key)?.localTurns ?? [], mark)
+      for (const [askId, resolution] of retiredAmong(
+        askIds,
+        retiredAsksFor(key)
+      ))
+        retireAsk(askId, resolution, key)
     }
 
     const retiredAsks = new Map<string, Map<string, AskUserResolution>>()

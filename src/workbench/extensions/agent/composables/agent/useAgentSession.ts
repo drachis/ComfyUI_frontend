@@ -2604,23 +2604,31 @@ export function useAgentSession(deps: AgentSessionDeps) {
     return { reattached }
   }
 
-  async function restoreAsksAfterRefusedSend({
+  async function settleRefusedSend({
+    sendId,
+    origin,
     error,
     accepted,
     threadAtSend,
     generation,
     dismissedAskIds
   }: {
+    sendId: string
+    origin: PendingSendOrigin
     error: unknown
     accepted: boolean
     threadAtSend: string
     generation: number
     dismissedAskIds: string[]
   }): Promise<void> {
-    if (serverRefusedSendOverCard(error, dismissedAskIds))
+    const failure = classifySendFailure(error)
+    if (serverRefusedSendOverCard(error, dismissedAskIds)) {
+      recordFailedPendingSend(sendId, origin, { ...failure, uncertain: true })
       await reloadRefusedThread(threadAtSend, generation)
-    if (!accepted && refusedBeforeAcceptance(error))
+      if (conversationStore.getPendingSend(sendId) === undefined) return
+    } else if (!accepted && refusedBeforeAcceptance(error))
       conversationStore.restoreAsks(dismissedAskIds, threadAtSend)
+    recordFailedPendingSend(sendId, origin, failure)
   }
 
   async function recoverFailedSend({
@@ -2656,16 +2664,16 @@ export function useAgentSession(deps: AgentSessionDeps) {
         generation,
         dismissedAskIds
       })
-      if (conflict === null) {
-        await restoreAsksAfterRefusedSend({
+      if (conflict === null)
+        await settleRefusedSend({
+          sendId,
+          origin,
           error,
           accepted,
           threadAtSend,
           generation,
           dismissedAskIds
         })
-        recordFailedPendingSend(sendId, origin, classifySendFailure(error))
-      }
     }
     if (stop?.stoppedTurnId !== undefined)
       trackCommittedStop(captureStopMetadata(stop.stoppedTurnId, stop.method))

@@ -3871,6 +3871,92 @@ describe('useAgentSession (v1 composition root)', () => {
       expect(runCard()).toMatchObject({ dismissed: true })
     })
 
+    it('settles the send when the reload after a server error shows the agent took it', async () => {
+      const { session } = await parkedOnApproval({
+        postMessage: refusedSend(
+          new AgentApiError('Bad Gateway', 502, { error: 'Bad Gateway' })
+        ),
+        getMessages: vi.fn(async (): Promise<AgentMessages> => [
+          historyRow(1, 'user', 'turn-1', 'build it and run it'),
+          historyRow(2, 'assistant', 'turn-1', 'Stopped.', 'msg-1'),
+          historyRow(3, 'user', 'turn-2', 'actually, do this instead'),
+          pendingApprovalRow(4, 'turn-2', 'msg-2')
+        ])
+      })
+
+      expect(await sendOverCard(session, 'actually, do this instead')).toBe(
+        false
+      )
+
+      expect(lastNotice(session)).toBeUndefined()
+      expect(
+        session.entries.value.filter(
+          (entry) =>
+            entry.role === 'user' && entry.text === 'actually, do this instead'
+        )
+      ).toHaveLength(1)
+    })
+
+    it('records the original failure when the reload after a server error does not show the message', async () => {
+      const { session } = await parkedOnApproval({
+        postMessage: refusedSend(
+          new AgentApiError('Internal Server Error', 500, {
+            error: 'Internal Server Error'
+          })
+        ),
+        getMessages: waitingTurn('turn-1:call-1')
+      })
+
+      expect(await sendOverCard(session, 'actually, do this instead')).toBe(
+        false
+      )
+
+      const failed = session.entries.value.findLast(
+        (entry) => entry.role === 'user' && entry.pending?.status === 'failed'
+      )
+      expect(failed?.role === 'user' && failed.pending?.failure).toEqual(
+        expect.objectContaining({
+          message: 'Message failed to send: Internal Server Error'
+        })
+      )
+      expect(
+        failed?.role === 'user' && failed.pending?.failure?.uncertain
+      ).toBeFalsy()
+    })
+
+    it('drops a reload after a server error that answers after its timeout', async () => {
+      let answerReload = (_history: AgentMessages) => {}
+      const postMessage = refusedSend(
+        new AgentApiError('Bad Gateway', 502, { error: 'Bad Gateway' })
+      ).mockResolvedValueOnce({ thread_id: 'th-1', message_id: 'msg-3' })
+      const { session, rest } = await parkedOnApproval({ postMessage })
+      vi.mocked(rest.getMessages).mockImplementationOnce(
+        () =>
+          new Promise<AgentMessages>((resolve) => {
+            answerReload = resolve
+          })
+      )
+      vi.useFakeTimers()
+      try {
+        const sent = sendOverCard(session, 'actually, do this instead')
+        await vi.waitFor(() => expect(rest.getMessages).toHaveBeenCalled())
+        await vi.advanceTimersByTimeAsync(10_000)
+        expect(await sent).toBe(false)
+      } finally {
+        vi.useRealTimers()
+      }
+      expect(await session.sendMessage('something newer')).toBe(true)
+      expect(useAgentConversationStore().activeTurnId).toBe('msg-3')
+
+      answerReload([
+        historyRow(1, 'user', 'turn-1', 'build it and run it'),
+        pendingApprovalRow(2, 'turn-1', 'msg-1', 'turn-1:call-1')
+      ])
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+
+      expect(useAgentConversationStore().activeTurnId).toBe('msg-3')
+    })
+
     it.for([
       {
         name: 'it is out of credits',
