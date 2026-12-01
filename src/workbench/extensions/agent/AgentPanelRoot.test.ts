@@ -11423,6 +11423,41 @@ describe('AgentPanelRoot sending while a run card waits', () => {
     expect(fetchRequests({ method: 'POST', url: /\/messages/ })).toHaveLength(0)
   })
 
+  const waitingApprovalHistory = () => [
+    {
+      id: 'row-1',
+      thread_id: 'th-1',
+      seq: 1,
+      role: 'user',
+      status: 'complete',
+      turn_id: 'turn-approval',
+      content: { text: 'run it' }
+    },
+    {
+      id: 'turn-approval',
+      thread_id: 'th-1',
+      seq: 2,
+      role: 'assistant',
+      status: 'streaming',
+      turn_id: 'turn-approval',
+      content: {},
+      pending_ask: {
+        message_id: 'turn-approval',
+        ask_id: 'turn-approval:call-1',
+        kind: 'run_approval',
+        context: { workflow_id: 'workflow-1' },
+        prompt: 'Run it?',
+        options: [
+          { id: 'run', label: 'Run' },
+          { id: 'cancel', label: 'Cancel' }
+        ],
+        min_selections: 1,
+        max_selections: 1,
+        allow_other: false
+      }
+    }
+  ]
+
   it('reopens the card with a hint when the agent refuses the send, then queues', async () => {
     respondToFetch({}, () => json(200, {}))
     respondToFetch({ method: 'POST', url: /\/messages/ }, () =>
@@ -11433,40 +11468,7 @@ describe('AgentPanelRoot sending while a run card waits', () => {
       })
     )
     respondToFetch({ method: 'GET', url: /\/messages/ }, () =>
-      json(200, [
-        {
-          id: 'row-1',
-          thread_id: 'th-1',
-          seq: 1,
-          role: 'user',
-          status: 'complete',
-          turn_id: 'turn-approval',
-          content: { text: 'run it' }
-        },
-        {
-          id: 'turn-approval',
-          thread_id: 'th-1',
-          seq: 2,
-          role: 'assistant',
-          status: 'streaming',
-          turn_id: 'turn-approval',
-          content: {},
-          pending_ask: {
-            message_id: 'turn-approval',
-            ask_id: 'turn-approval:call-1',
-            kind: 'run_approval',
-            context: { workflow_id: 'workflow-1' },
-            prompt: 'Run it?',
-            options: [
-              { id: 'run', label: 'Run' },
-              { id: 'cancel', label: 'Cancel' }
-            ],
-            min_selections: 1,
-            max_selections: 1,
-            allow_other: false
-          }
-        }
-      ])
+      json(200, waitingApprovalHistory())
     )
     showRunCard()
     await typeInComposer('make it red instead')
@@ -11506,7 +11508,7 @@ describe('AgentPanelRoot sending while a run card waits', () => {
       { method: 'GET', url: /\/messages/ },
       () =>
         new Promise<Response>((resolve) => {
-          answerReload = () => resolve(json(200, []))
+          answerReload = () => resolve(json(200, waitingApprovalHistory()))
         })
     )
     showRunCard()
@@ -11527,6 +11529,13 @@ describe('AgentPanelRoot sending while a run card waits', () => {
       )
     )
     answerReload()
+
+    expect(
+      await screen.findByText('Answer the card or press Stop first.')
+    ).toBeVisible()
+    expect(useAgentPromptQueueStore().items.map((item) => item.text)).toEqual([
+      'make it blue instead'
+    ])
   })
 })
 

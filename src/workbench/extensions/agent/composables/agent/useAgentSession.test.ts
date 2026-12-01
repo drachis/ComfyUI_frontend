@@ -3870,6 +3870,9 @@ describe('useAgentSession (v1 composition root)', () => {
       )
 
       expect(runCard()).toMatchObject({ dismissed: true })
+      expect(lastNotice(session)).toBe(
+        'Could not confirm whether the server received your message. Check your chat before sending again.'
+      )
       expect(session.notices.value).toEqual([])
       expect(reportError).toHaveBeenCalledWith(
         expect.any(TypeError),
@@ -3987,6 +3990,10 @@ describe('useAgentSession (v1 composition root)', () => {
       ])
 
       expect(await sent).toBe(false)
+      expect(failure()).toMatchObject({
+        message: 'Message failed to send: Internal Server Error'
+      })
+      expect(failure()?.uncertain).toBeFalsy()
       expect(failure()?.retryable).not.toBe(false)
     })
 
@@ -4033,6 +4040,12 @@ describe('useAgentSession (v1 composition root)', () => {
 
       expect(await sentB).toBe(false)
       expect(lastNotice(session)).toBeUndefined()
+      expect(
+        session.entries.value.filter(
+          (entry) =>
+            entry.role === 'user' && entry.text === 'use the other clip'
+        )
+      ).toHaveLength(1)
     })
 
     it.for([
