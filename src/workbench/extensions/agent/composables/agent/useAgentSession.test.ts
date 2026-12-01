@@ -3495,12 +3495,8 @@ describe('useAgentSession (v1 composition root)', () => {
     // values would fail on a tuning change that broke nothing.
     const PAST_ASK_RESOLUTION_GRACE_MS = 60_000
 
-    const parkedOnApproval = async () => {
-      const answerAsk = vi.fn(async (): Promise<AgentAnswerAccepted> => ({
-        status: 'answered',
-        selected: ['run']
-      }))
-      const postMessage = vi
+    const firstAccepted = () =>
+      vi
         .fn<
           (
             threadId: string,
@@ -3508,15 +3504,29 @@ describe('useAgentSession (v1 composition root)', () => {
           ) => Promise<AgentTurnAccepted>
         >()
         .mockResolvedValueOnce({ thread_id: 'th-1', message_id: 'msg-1' })
-        .mockResolvedValue({ thread_id: 'th-1', message_id: 'msg-2' })
-      const rest = fakeRest({ answerAsk, postMessage })
+
+    const parkedOnApproval = async (
+      overrides: Partial<AgentRestClient> = {}
+    ) => {
+      const answerAsk = vi.fn(async (): Promise<AgentAnswerAccepted> => ({
+        status: 'answered',
+        selected: ['run']
+      }))
+      const rest = fakeRest({
+        answerAsk,
+        postMessage: firstAccepted().mockResolvedValue({
+          thread_id: 'th-1',
+          message_id: 'msg-2'
+        }),
+        ...overrides
+      })
       const events = fakeEvents()
       const session = useAgentSession({ rest, events: events.source })
       session.start()
       events.status(true)
       await session.sendMessage('build it and run it')
       events.emit(runApproval('msg-1'))
-      return { session, answerAsk, ...events }
+      return { session, answerAsk, rest, ...events }
     }
 
     const runCard = () =>
@@ -3580,11 +3590,17 @@ describe('useAgentSession (v1 composition root)', () => {
     })
 
     it('is not dismissed by a plain send while its turn is still running', async () => {
-      const { session } = await parkedOnApproval()
+      const { session, answerAsk } = await parkedOnApproval()
 
       await session.sendMessage('something else')
 
       expect(runCard()).not.toHaveProperty('dismissed')
+      await session.answerAsk('turn-1:call-1', { selected: ['run'] })
+      expect(answerAsk).toHaveBeenCalledWith('th-1', 'turn-1:call-1', {
+        selected: ['run']
+      })
+      expect(cardOnScreen()).toBe(false)
+      expect(session.answeringAskIds.value.size).toBe(0)
     })
 
     it('dismisses itself once answered, since no resolution frame can reach it', async () => {
@@ -3665,69 +3681,21 @@ describe('useAgentSession (v1 composition root)', () => {
     )
 
     it('greys out as dismissed when a newer turn is sent', async () => {
-      const { source, emit, status } = fakeEvents()
-      const postMessage = vi
-        .fn<
-          (
-            threadId: string,
-            req: PostMessageInput
-          ) => Promise<AgentTurnAccepted>
-        >()
-        .mockResolvedValueOnce({ thread_id: 'th-1', message_id: 'msg-1' })
-        .mockImplementationOnce(async () => {
-          emit(askResolved('msg-1', 'turn-1:call-1', null, 'cancelled'))
-          return { thread_id: 'th-1', message_id: 'msg-2' }
-        })
-      const session = useAgentSession({
-        rest: fakeRest({ postMessage }),
-        events: source
+      const postMessage = firstAccepted()
+      const { session, emit } = await parkedOnApproval({ postMessage })
+      postMessage.mockImplementationOnce(async () => {
+        emit(askResolved('msg-1', 'turn-1:call-1', null, 'cancelled'))
+        return { thread_id: 'th-1', message_id: 'msg-2' }
       })
-      session.start()
-      status(true)
-      await session.sendMessage('build it and run it')
-      emit(runApproval('msg-1'))
+
       await sendOverCard(session, 'actually, do this instead')
+
       expect(useAgentConversationStore().activeTurnId).toBe('msg-2')
       expect(
         useAgentConversationStore().messages.flatMap((message) =>
           message.parts.filter((part) => part.type === 'runApproval')
         )
       ).toEqual([expect.objectContaining({ dismissed: true })])
-    })
-
-    it('keeps the card dismissed and the old turn running when the replacement send fails', async () => {
-      const { source, emit, status } = fakeEvents()
-      const postMessage = vi
-        .fn<
-          (
-            threadId: string,
-            req: PostMessageInput
-          ) => Promise<AgentTurnAccepted>
-        >()
-        .mockResolvedValueOnce({ thread_id: 'th-1', message_id: 'msg-1' })
-        .mockRejectedValueOnce(new TypeError('Failed to fetch'))
-      const rest = fakeRest({ postMessage })
-      const session = useAgentSession({ rest, events: source })
-      session.start()
-      status(true)
-      await session.sendMessage('build it and run it')
-      emit(runApproval('msg-1'))
-
-      expect(await sendOverCard(session, 'actually, do this instead')).toBe(
-        false
-      )
-
-      expect(rest.cancelMessage).not.toHaveBeenCalled()
-      const store = useAgentConversationStore()
-      expect(store.activeTurnId).toBe('msg-1')
-      expect(session.sendDismissesAsk.value).toBe(false)
-      expect(
-        store.messages.flatMap((message) =>
-          message.parts.filter((part) => part.type === 'runApproval')
-        )
-      ).toEqual([expect.objectContaining({ dismissed: true })])
-      emit(runApproval('msg-1', 'turn-1:call-2'))
-      expect(session.sendDismissesAsk.value).toBe(true)
     })
 
     const turnInProgress = () =>
@@ -3737,17 +3705,8 @@ describe('useAgentSession (v1 composition root)', () => {
         active_message_id: 'msg-1'
       })
 
-    function refusedSend(refusal: Error = turnInProgress()) {
-      return vi
-        .fn<
-          (
-            threadId: string,
-            req: PostMessageInput
-          ) => Promise<AgentTurnAccepted>
-        >()
-        .mockResolvedValueOnce({ thread_id: 'th-1', message_id: 'msg-1' })
-        .mockRejectedValueOnce(refusal)
-    }
+    const refusedSend = (refusal: Error = turnInProgress()) =>
+      firstAccepted().mockRejectedValueOnce(refusal)
 
     function waitingTurn(pendingAskId?: string) {
       return vi.fn(async (): Promise<AgentMessages> => [
@@ -3755,6 +3714,11 @@ describe('useAgentSession (v1 composition root)', () => {
         pendingApprovalRow(2, 'turn-1', 'msg-1', pendingAskId)
       ])
     }
+
+    const failedReload = () =>
+      vi.fn(async (): Promise<AgentMessages> => {
+        throw new TypeError('Failed to fetch')
+      })
 
     function lastNotice(session: ReturnType<typeof useAgentSession>) {
       const failed = session.entries.value.findLast(
@@ -3765,17 +3729,28 @@ describe('useAgentSession (v1 composition root)', () => {
         : undefined
     }
 
+    it('keeps the card dismissed and the old turn running when the replacement send fails', async () => {
+      const { session, rest, emit } = await parkedOnApproval({
+        postMessage: refusedSend(new TypeError('Failed to fetch'))
+      })
+
+      expect(await sendOverCard(session, 'actually, do this instead')).toBe(
+        false
+      )
+
+      expect(rest.cancelMessage).not.toHaveBeenCalled()
+      expect(useAgentConversationStore().activeTurnId).toBe('msg-1')
+      expect(session.sendDismissesAsk.value).toBe(false)
+      expect(runCard()).toMatchObject({ dismissed: true })
+      emit(runApproval('msg-1', 'turn-1:call-2'))
+      expect(session.sendDismissesAsk.value).toBe(true)
+    })
+
     it('reopens the card and stops offering Send over cards when the agent refuses the message', async () => {
-      const { source, emit, status } = fakeEvents()
-      const rest = fakeRest({
+      const { session, rest, emit } = await parkedOnApproval({
         postMessage: refusedSend(),
         getMessages: waitingTurn('turn-1:call-1')
       })
-      const session = useAgentSession({ rest, events: source })
-      session.start()
-      status(true)
-      await session.sendMessage('build it and run it')
-      emit(runApproval('msg-1'))
       expect(session.sendDismissesAsk.value).toBe(true)
 
       expect(await sendOverCard(session, 'actually, do this instead')).toBe(
@@ -3808,9 +3783,60 @@ describe('useAgentSession (v1 composition root)', () => {
       expect(session.sendDismissesAsk.value).toBe(false)
     })
 
+    it.for([
+      {
+        name: 'fails',
+        getMessages: failedReload,
+        card: expect.objectContaining({ dismissed: false })
+      },
+      {
+        name: 'shows the card already closed',
+        getMessages: () => waitingTurn(),
+        card: undefined
+      }
+    ])(
+      'reopens the card and stops offering Send over cards when the refusal reload $name',
+      async ({ getMessages, card }) => {
+        const { session, emit } = await parkedOnApproval({
+          postMessage: refusedSend(),
+          getMessages: getMessages()
+        })
+
+        expect(await sendOverCard(session, 'actually, do this instead')).toBe(
+          false
+        )
+
+        expect(runCard()).toEqual(card)
+        expect(lastNotice(session)).toBe('Answer the card or press Stop first.')
+        emit(runApproval('msg-1', 'turn-1:call-2'))
+        expect(session.sendDismissesAsk.value).toBe(false)
+      }
+    )
+
+    it('reopens the card before a slow refusal reload answers', async () => {
+      const { session, rest } = await parkedOnApproval({
+        postMessage: refusedSend()
+      })
+      vi.mocked(rest.getMessages).mockImplementation(
+        () => new Promise<AgentMessages>(() => {})
+      )
+      vi.useFakeTimers()
+      try {
+        const sent = sendOverCard(session, 'actually, do this instead')
+        await vi.waitFor(() =>
+          expect(runCard()).toMatchObject({ dismissed: false })
+        )
+        await vi.advanceTimersByTimeAsync(10_000)
+
+        expect(await sent).toBe(false)
+        expect(runCard()).toMatchObject({ dismissed: false })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
     it('reopens the card when the server refuses the replacement with an error', async () => {
-      const { source, emit, status } = fakeEvents()
-      const rest = fakeRest({
+      const { session, rest } = await parkedOnApproval({
         postMessage: refusedSend(
           new AgentApiError('bad gateway', 502, {
             error: 'failed to inspect attached workflow'
@@ -3818,11 +3844,6 @@ describe('useAgentSession (v1 composition root)', () => {
         ),
         getMessages: waitingTurn('turn-1:call-1')
       })
-      const session = useAgentSession({ rest, events: source })
-      session.start()
-      status(true)
-      await session.sendMessage('build it and run it')
-      emit(runApproval('msg-1'))
 
       expect(await sendOverCard(session, 'actually, do this instead')).toBe(
         false
@@ -3835,56 +3856,19 @@ describe('useAgentSession (v1 composition root)', () => {
       expect(rest.cancelMessage).not.toHaveBeenCalled()
     })
 
-    it('keeps offering Send over cards when the reload shows a different card', async () => {
-      const { source, emit, status } = fakeEvents()
-      const session = useAgentSession({
-        rest: fakeRest({
-          postMessage: refusedSend(),
-          getMessages: waitingTurn('turn-1:call-2')
-        }),
-        events: source
+    it('keeps the card dismissed when the reload after a server error fails', async () => {
+      const { session } = await parkedOnApproval({
+        postMessage: refusedSend(
+          new AgentApiError('Bad Gateway', 502, { error: 'Bad Gateway' })
+        ),
+        getMessages: failedReload()
       })
-      session.start()
-      status(true)
-      await session.sendMessage('build it and run it')
-      emit(runApproval('msg-1'))
-
-      expect(await sendOverCard(session, 'actually, do this instead')).toBe(
-        false
-      )
-
-      expect(session.sendDismissesAsk.value).toBe(true)
-      expect(lastNotice(session)).toBe(
-        'This chat still has a response running. Wait for it to finish, or stop it, then send again.'
-      )
-    })
-
-    it('keeps the card dismissed and Send over cards on when the refusal reload fails', async () => {
-      const { source, emit, status } = fakeEvents()
-      const session = useAgentSession({
-        rest: fakeRest({
-          postMessage: refusedSend(),
-          getMessages: vi.fn(async (): Promise<AgentMessages> => {
-            throw new TypeError('Failed to fetch')
-          })
-        }),
-        events: source
-      })
-      session.start()
-      status(true)
-      await session.sendMessage('build it and run it')
-      emit(runApproval('msg-1'))
 
       expect(await sendOverCard(session, 'actually, do this instead')).toBe(
         false
       )
 
       expect(runCard()).toMatchObject({ dismissed: true })
-      expect(lastNotice(session)).toBe(
-        'This chat still has a response running. Wait for it to finish, or stop it, then send again.'
-      )
-      emit(runApproval('msg-1', 'turn-1:call-2'))
-      expect(session.sendDismissesAsk.value).toBe(true)
     })
 
     it.for([
@@ -3903,25 +3887,14 @@ describe('useAgentSession (v1 composition root)', () => {
       },
       {
         name: 'it rejects an attachment',
-        refusal: () =>
-          new AgentApiError('a.pdf is not a file type the agent accepts', 422, {
-            type: 'ATTACHMENT_TYPE_NOT_ACCEPTED',
-            rejected: ['a.pdf'],
-            rejected_count: 1
-          })
+        refusal: () => attachmentRejected()
       }
     ])(
       'reopens the card and keeps Send over cards on when $name',
       async ({ refusal }) => {
-        const { source, emit, status } = fakeEvents()
-        const session = useAgentSession({
-          rest: fakeRest({ postMessage: refusedSend(refusal()) }),
-          events: source
+        const { session } = await parkedOnApproval({
+          postMessage: refusedSend(refusal())
         })
-        session.start()
-        status(true)
-        await session.sendMessage('build it and run it')
-        emit(runApproval('msg-1'))
 
         expect(await sendOverCard(session, 'actually, do this instead')).toBe(
           false
@@ -3932,162 +3905,69 @@ describe('useAgentSession (v1 composition root)', () => {
       }
     )
 
-    it('keeps the card dismissed when the reload after a server error fails', async () => {
-      const { source, emit, status } = fakeEvents()
-      const session = useAgentSession({
-        rest: fakeRest({
-          postMessage: refusedSend(
-            new AgentApiError('Bad Gateway', 502, { error: 'Bad Gateway' })
-          ),
-          getMessages: vi.fn(async (): Promise<AgentMessages> => {
-            throw new TypeError('Failed to fetch')
-          })
-        }),
-        events: source
-      })
-      session.start()
-      status(true)
-      await session.sendMessage('build it and run it')
-      emit(runApproval('msg-1'))
-
-      expect(await sendOverCard(session, 'actually, do this instead')).toBe(
-        false
+    function attachmentRejected() {
+      return new AgentApiError(
+        'a.pdf is not a file type the agent accepts',
+        422,
+        {
+          type: 'ATTACHMENT_TYPE_NOT_ACCEPTED',
+          rejected: ['a.pdf'],
+          rejected_count: 1
+        }
       )
-
-      expect(runCard()).toMatchObject({ dismissed: true })
-    })
+    }
 
     function heldSend() {
       let refuse = (_error: Error) => {}
       const held = new Promise<AgentTurnAccepted>((_resolve, reject) => {
         refuse = reject
       })
-      const postMessage = vi
-        .fn<
-          (
-            threadId: string,
-            req: PostMessageInput
-          ) => Promise<AgentTurnAccepted>
-        >()
-        .mockResolvedValueOnce({ thread_id: 'th-1', message_id: 'msg-1' })
-        .mockReturnValueOnce(held)
+      const postMessage = firstAccepted().mockReturnValueOnce(held)
       return { postMessage, refuse: (error: Error) => refuse(error) }
     }
 
     it('drops a run card another tab answered while the send was in flight', async () => {
-      const { source, emit, status } = fakeEvents()
       const { postMessage, refuse } = heldSend()
-      const session = useAgentSession({
-        rest: fakeRest({ postMessage }),
-        events: source
-      })
-      session.start()
-      status(true)
-      await session.sendMessage('build it and run it')
-      emit(runApproval('msg-1'))
+      const { session, emit } = await parkedOnApproval({ postMessage })
 
       const sent = sendOverCard(session, 'actually, do this instead')
       await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(2))
       emit(askResolved('msg-1', 'turn-1:call-1', ['run']))
-      refuse(
-        new AgentApiError('a.pdf is not a file type the agent accepts', 422, {
-          type: 'ATTACHMENT_TYPE_NOT_ACCEPTED',
-          rejected: ['a.pdf'],
-          rejected_count: 1
-        })
-      )
+      refuse(attachmentRejected())
 
       expect(await sent).toBe(false)
       expect(runCard()).toBeUndefined()
     })
 
-    it('records nothing in a new chat when the send over a card is refused after leaving', async () => {
-      const { source, emit, status } = fakeEvents()
-      const { postMessage, refuse } = heldSend()
-      const session = useAgentSession({
-        rest: fakeRest({ postMessage }),
-        events: source
-      })
-      session.start()
-      status(true)
-      await session.sendMessage('build it and run it')
-      emit(runApproval('msg-1'))
-
-      const sent = sendOverCard(session, 'actually, do this instead')
-      await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(2))
-      session.newChat()
-      refuse(
-        new AgentApiError('a.pdf is not a file type the agent accepts', 422, {
-          type: 'ATTACHMENT_TYPE_NOT_ACCEPTED',
-          rejected: ['a.pdf'],
-          rejected_count: 1
+    it.for([
+      { name: 'rejects an attachment', refusal: attachmentRejected },
+      { name: 'answers with a turn in progress', refusal: turnInProgress }
+    ])(
+      'reopens the card for when you return, when the agent $name after you left the chat',
+      async ({ refusal }) => {
+        const { postMessage, refuse } = heldSend()
+        const { session } = await parkedOnApproval({
+          postMessage,
+          getMessages: waitingTurn('turn-1:call-1')
         })
-      )
 
-      expect(await sent).toBe(false)
-      expect(session.entries.value).toEqual([])
-    })
+        const sent = sendOverCard(session, 'actually, do this instead')
+        await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(2))
+        session.newChat()
+        refuse(refusal())
 
-    it('keeps Send over cards on when a card is back open but the send fails for another reason', async () => {
-      const { source, emit, status } = fakeEvents()
-      const { postMessage, refuse } = heldSend()
-      const session = useAgentSession({
-        rest: fakeRest({ postMessage }),
-        events: source
-      })
-      session.start()
-      status(true)
-      await session.sendMessage('build it and run it')
-      emit(runApproval('msg-1'))
-
-      const sent = sendOverCard(session, 'actually, do this instead')
-      await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(2))
-      useAgentConversationStore().restoreActiveAsks(['turn-1:call-1'])
-      refuse(new AgentApiError('conflict', 409, { error: 'conflict' }))
-
-      expect(await sent).toBe(false)
-      expect(session.sendDismissesAsk.value).toBe(true)
-    })
-
-    it('keeps offering Send over cards when the refusal comes after the agent closed the card', async () => {
-      const { source, emit, status } = fakeEvents()
-      const session = useAgentSession({
-        rest: fakeRest({
-          postMessage: refusedSend(),
-          getMessages: waitingTurn()
-        }),
-        events: source
-      })
-      session.start()
-      status(true)
-      await session.sendMessage('build it and run it')
-      emit(runApproval('msg-1'))
-
-      expect(await sendOverCard(session, 'actually, do this instead')).toBe(
-        false
-      )
-
-      expect(runCard()).toBeUndefined()
-      expect(lastNotice(session)).toBe(
-        'This chat still has a response running. Wait for it to finish, or stop it, then send again.'
-      )
-      emit(runApproval('msg-1', 'turn-1:call-2'))
-      expect(session.sendDismissesAsk.value).toBe(true)
-    })
+        expect(await sent).toBe(false)
+        expect(session.entries.value).toEqual([])
+        await session.loadThread('th-1')
+        expect(runCard()).toMatchObject({ dismissed: false })
+      }
+    )
 
     it('keeps offering Send over cards after an ordinary send is refused', async () => {
-      const { source, emit, status } = fakeEvents()
-      const session = useAgentSession({
-        rest: fakeRest({
-          postMessage: refusedSend(),
-          getMessages: waitingTurn('turn-1:call-1')
-        }),
-        events: source
+      const { session } = await parkedOnApproval({
+        postMessage: refusedSend(),
+        getMessages: waitingTurn('turn-1:call-1')
       })
-      session.start()
-      status(true)
-      await session.sendMessage('build it and run it')
-      emit(runApproval('msg-1'))
 
       expect(await session.sendMessage('and make it red')).toBe(false)
 
@@ -4104,33 +3984,24 @@ describe('useAgentSession (v1 composition root)', () => {
         message_id: 'msg-2'
       }
     ) {
-      return vi
-        .fn<
-          (
-            threadId: string,
-            req: PostMessageInput
-          ) => Promise<AgentTurnAccepted>
-        >()
-        .mockResolvedValueOnce({ thread_id: 'th-1', message_id: 'msg-1' })
-        .mockImplementationOnce(async () => {
-          await stop()
-          if (ack instanceof Error) throw ack
-          return ack
-        })
+      return firstAccepted().mockImplementationOnce(async () => {
+        await stop()
+        if (ack instanceof Error) throw ack
+        return ack
+      })
     }
 
+    const stopClickTurns = () =>
+      telemetry.trackAgentStopClicked.mock.calls.map(
+        ([metadata]) => metadata.turn_id
+      )
+
     it('stops the replacement turn when Stop lands while it is posting', async () => {
-      const { source, emit, status } = fakeEvents()
       const stopDuringPost = vi.fn<() => Promise<void>>()
-      const rest = fakeRest({
+      const { session, rest } = await parkedOnApproval({
         postMessage: replacementPostWithStop(stopDuringPost)
       })
-      const session = useAgentSession({ rest, events: source })
       stopDuringPost.mockImplementation(() => session.stopTurn('button'))
-      session.start()
-      status(true)
-      await session.sendMessage('build it and run it')
-      emit(runApproval('msg-1'))
 
       expect(await sendOverCard(session, 'actually, do this instead')).toBe(
         true
@@ -4140,24 +4011,14 @@ describe('useAgentSession (v1 composition root)', () => {
         ['th-1', 'msg-1'],
         ['th-1', 'msg-2']
       ])
-      expect(
-        telemetry.trackAgentStopClicked.mock.calls.map(
-          ([metadata]) => metadata.turn_id
-        )
-      ).toEqual(['msg-2'])
+      expect(stopClickTurns()).toEqual(['msg-2'])
     })
 
     it('stops the replacement turn when Stop comes through a remounted panel', async () => {
-      const { source, emit, status } = fakeEvents()
       const stopDuringPost = vi.fn<() => Promise<void>>()
-      const rest = fakeRest({
+      const { session, rest } = await parkedOnApproval({
         postMessage: replacementPostWithStop(stopDuringPost)
       })
-      const session = useAgentSession({ rest, events: source })
-      session.start()
-      status(true)
-      await session.sendMessage('build it and run it')
-      emit(runApproval('msg-1'))
       stopDuringPost.mockImplementation(() =>
         useAgentSession({ rest, events: fakeEvents().source }).stopTurn()
       )
@@ -4170,8 +4031,7 @@ describe('useAgentSession (v1 composition root)', () => {
       ])
     })
 
-    it('does not carry a Stop from a refused replacement to a later turn', async () => {
-      const { source, emit, status } = fakeEvents()
+    it('counts a Stop once for the stopped turn and does not carry it to a later turn when the replacement is refused', async () => {
       const stopDuringPost = vi.fn<() => Promise<void>>()
       const postMessage = replacementPostWithStop(
         stopDuringPost,
@@ -4179,16 +4039,11 @@ describe('useAgentSession (v1 composition root)', () => {
           error: 'failed to inspect attached workflow'
         })
       ).mockResolvedValueOnce({ thread_id: 'th-1', message_id: 'msg-3' })
-      const rest = fakeRest({
+      const { session, rest, emit } = await parkedOnApproval({
         postMessage,
         getMessages: waitingTurn('turn-1:call-1')
       })
-      const session = useAgentSession({ rest, events: source })
-      stopDuringPost.mockImplementation(() => session.stopTurn())
-      session.start()
-      status(true)
-      await session.sendMessage('build it and run it')
-      emit(runApproval('msg-1'))
+      stopDuringPost.mockImplementation(() => session.stopTurn('button'))
 
       expect(await sendOverCard(session, 'actually, do this instead')).toBe(
         false
@@ -4199,6 +4054,21 @@ describe('useAgentSession (v1 composition root)', () => {
       expect(vi.mocked(rest.cancelMessage).mock.calls).toEqual([
         ['th-1', 'msg-1']
       ])
+      expect(stopClickTurns()).toEqual(['msg-1'])
+    })
+
+    it('counts a Stop once for the stopped turn when the replacement is refused with a turn in progress', async () => {
+      const stopDuringPost = vi.fn<() => Promise<void>>()
+      const { session } = await parkedOnApproval({
+        postMessage: replacementPostWithStop(stopDuringPost, turnInProgress()),
+        getMessages: waitingTurn('turn-1:call-1')
+      })
+      stopDuringPost.mockImplementation(() => session.stopTurn('button'))
+
+      expect(await sendOverCard(session, 'actually, do this instead')).toBe(
+        false
+      )
+      await vi.waitFor(() => expect(stopClickTurns()).toEqual(['msg-1']))
     })
 
     // `asks.go` documents 5xx here as the retryable status and re-drives the

@@ -106,6 +106,7 @@ export interface PendingSendEntryState {
 
 interface PendingSendStop {
   method?: AgentStopMethod
+  stoppedTurnId?: TurnId
 }
 
 export interface PendingSentAttachment {
@@ -229,6 +230,14 @@ const ASK_RESOLUTION_GRACE_MS = 15_000
 
 function isLoadSkillPart(part: AssistantMessage['parts'][number]): boolean {
   return part.type === 'tool' && part.name === 'load_skill'
+}
+
+function withAsksMarked<T extends Pick<AssistantMessage, 'parts'>>(
+  message: T,
+  mark: AskMark
+): T {
+  const parts = markAskParts(message.parts, mark)
+  return parts === message.parts ? message : { ...message, parts }
 }
 
 function pendingAskIdsOf(message: AssistantMessage): string[] {
@@ -927,12 +936,29 @@ export const useAgentConversationStore = defineStore(
       return askIds
     }
 
-    function restoreActiveAsks(askIds: readonly string[]): void {
-      markActiveAsks({ askIds, dismissed: false })
-      const retired = retiredAsksFor()
+    function restoreAsks(askIds: readonly string[], owner?: string): void {
+      if (askIds.length === 0) return
+      const key = threadKey(owner)
+      const mark = { askIds, dismissed: false }
+      if (key === threadKey()) {
+        messages.value = messages.value.map((message) =>
+          withAsksMarked(message, mark)
+        )
+        activeSlot.value?.transport.markAsks(mark)
+        for (const settledTransport of settledActiveTransports)
+          settledTransport.markAsks(mark)
+      }
+      for (const entry of backgroundTurns.values())
+        if (entry.threadId === key) {
+          entry.transport.markAsks(mark)
+          refreshBackgroundAskIds(entry)
+        }
+      for (const turn of knownChats.get(key)?.localTurns ?? [])
+        turn.message = withAsksMarked(turn.message, mark)
+      const retired = retiredAsksFor(key)
       for (const askId of askIds) {
         const resolution = retired.get(askId)
-        if (resolution) retireAsk(askId, resolution)
+        if (resolution) retireAsk(askId, resolution, key)
       }
     }
 
@@ -1332,13 +1358,17 @@ export const useAgentConversationStore = defineStore(
 
     function markPendingSendStopped(
       origin: PendingSendOrigin,
-      method?: PendingSendStop['method']
+      method?: PendingSendStop['method'],
+      stoppedTurnId?: TurnId
     ): boolean {
       let marked = false
       for (const [id, send] of pendingSends) {
         if (send.status !== 'sending' || !originsEqual(send.origin, origin))
           continue
-        pendingSends.set(id, { ...send, stopRequested: { method } })
+        pendingSends.set(id, {
+          ...send,
+          stopRequested: { method, stoppedTurnId }
+        })
         marked = true
       }
       return marked
@@ -3565,8 +3595,7 @@ export const useAgentConversationStore = defineStore(
       commitAsk,
       retireAsk,
       dismissActiveAsks,
-      restoreActiveAsks,
-      activeTurnOwnsAsk,
+      restoreAsks,
       isAskRetired,
       isAskPermanentlyRetired,
       confirmAskPending,

@@ -3472,6 +3472,30 @@ describe('useAgentConversationStore', () => {
       )
     })
 
+    it('offers no Send over a credits pause card', () => {
+      const store = useAgentConversationStore()
+      store.setThreadId('th')
+      store.startTurn(T1)
+      store.ingest(
+        runApproval('t1', 'turn-1:call-1', {
+          kind: 'paused',
+          prompt: 'Paused until credits are added.',
+          options: [{ id: 'resume', label: 'Resume' }],
+          context: {
+            message: 'Paused until credits are added.',
+            reason: 'no_funds',
+            recheck_after_seconds: 60
+          }
+        })
+      )
+
+      expect(store.messages[0].parts).toContainEqual(
+        expect.objectContaining({ type: 'paused' })
+      )
+      expect(store.activeAskOpen).toBe(false)
+      expect(store.dismissActiveAsks()).toEqual([])
+    })
+
     it('reopens the cards a refused send dismissed, keeping answers another tab gave', () => {
       const store = useAgentConversationStore()
       store.setThreadId('th')
@@ -3501,7 +3525,7 @@ describe('useAgentConversationStore', () => {
       store.retireAsk('turn-1:call-2', answered)
       store.retireAsk('turn-1:call-4', answered)
 
-      store.restoreActiveAsks(askIds)
+      store.restoreAsks(askIds)
 
       const card = (askId: string) =>
         store.messages[0].parts.find(
@@ -4232,6 +4256,25 @@ describe('useAgentConversationStore', () => {
       }
     )
 
+    it('awaits approval again when the card is restored after its turn moved to the background', () => {
+      openTab('workflows/a.json')
+      const store = storeWithTurnOn(knownTab('workflows/a.json'), false)
+      store.ingest(runApproval('t1', 'ask-1'))
+      const askIds = store.dismissActiveAsks()
+      store.stashActiveTurn()
+      store.setThreadId('th-other')
+      store.hydrate([])
+      expect(store.turnTabs).toEqual([
+        { path: 'workflows/a.json', awaitingApproval: false }
+      ])
+
+      store.restoreAsks(askIds, 'th')
+
+      expect(store.turnTabs).toEqual([
+        { path: 'workflows/a.json', awaitingApproval: true }
+      ])
+    })
+
     it('stops awaiting approval while Send has dismissed the run card', () => {
       openTab('workflows/a.json')
       const store = storeWithTurnOn(knownTab('workflows/a.json'), false)
@@ -4242,7 +4285,7 @@ describe('useAgentConversationStore', () => {
         { path: 'workflows/a.json', awaitingApproval: false }
       ])
 
-      store.restoreActiveAsks(askIds)
+      store.restoreAsks(askIds)
       expect(store.turnTabs).toEqual([
         { path: 'workflows/a.json', awaitingApproval: true }
       ])

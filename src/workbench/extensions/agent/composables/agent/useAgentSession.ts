@@ -2476,6 +2476,28 @@ export function useAgentSession(deps: AgentSessionDeps) {
     if (rememberedWorkflowId === sent.id) rememberedWorkflowId = null
   }
 
+  async function reloadRefusedThread(
+    threadAtSend: string,
+    generation: number
+  ): Promise<boolean> {
+    const reloadGeneration = ++refusedTurnReattachGeneration
+    const isCurrentReload = () =>
+      reloadGeneration === refusedTurnReattachGeneration &&
+      generation === loadGeneration &&
+      ownedGeneration === sessionGeneration &&
+      conversationStore.threadId === threadAtSend
+    await Promise.race([
+      hydrateFromServer(threadAtSend, isCurrentReload),
+      new Promise<void>((resolve) => setTimeout(resolve, RECONCILE_TIMEOUT_MS))
+    ])
+    const current = isCurrentReload()
+    if (reloadGeneration === refusedTurnReattachGeneration) {
+      refusedTurnReattachGeneration++
+      hydrationRevision.value += 1
+    }
+    return current
+  }
+
   async function reattachRefusedTurn(
     error: unknown,
     threadAtSend: string,
@@ -2483,27 +2505,14 @@ export function useAgentSession(deps: AgentSessionDeps) {
   ): Promise<boolean> {
     const conflict = parseTurnInProgress(error)
     if (conflict === undefined || threadAtSend === 'new') return false
-    const reattachGeneration = ++refusedTurnReattachGeneration
-    const isCurrentReattachment = () =>
-      reattachGeneration === refusedTurnReattachGeneration &&
-      generation === loadGeneration &&
-      ownedGeneration === sessionGeneration &&
-      conversationStore.threadId === threadAtSend
-    await Promise.race([
-      hydrateFromServer(threadAtSend, isCurrentReattachment),
-      new Promise<void>((resolve) => setTimeout(resolve, RECONCILE_TIMEOUT_MS))
-    ])
+    const current = await reloadRefusedThread(threadAtSend, generation)
     const activeTurnId = conversationStore.activeTurnId
-    const adoptedActiveTurn =
-      isCurrentReattachment() &&
+    return (
+      current &&
       activeTurnId !== null &&
       (conflict.active_message_id === undefined ||
         activeTurnId === conflict.active_message_id)
-    if (reattachGeneration === refusedTurnReattachGeneration) {
-      refusedTurnReattachGeneration++
-      hydrationRevision.value += 1
-    }
-    return adoptedActiveTurn
+    )
   }
 
   function isServer404DeletedSend(
@@ -2554,7 +2563,11 @@ export function useAgentSession(deps: AgentSessionDeps) {
       )
     })
     if (pending?.stopRequested)
-      void stopActiveTurn(pending.stopRequested.method)
+      void stopActiveTurn(
+        pending.stopRequested.stoppedTurnId === undefined
+          ? pending.stopRequested.method
+          : undefined
+      )
   }
 
   async function recoverTurnInProgress({
@@ -2574,6 +2587,7 @@ export function useAgentSession(deps: AgentSessionDeps) {
   }): Promise<{ reattached: boolean } | null> {
     if (parseTurnInProgress(error) === undefined || threadAtSend === 'new')
       return null
+    conversationStore.restoreAsks(dismissedAskIds, threadAtSend)
     const onScreen =
       (!stopped || ownedGeneration !== sessionGeneration) &&
       conversationStore.isOriginOnScreen(origin)
@@ -2584,39 +2598,19 @@ export function useAgentSession(deps: AgentSessionDeps) {
       conversationStore.takePendingSend(sendId)
       return { reattached }
     }
-    const refusedOverCard =
-      conversationStore.isOriginOnScreen(origin) &&
-      dismissedAskIds.some(conversationStore.activeTurnOwnsAsk)
+    const refusedOverCard = dismissedAskIds.length > 0
     if (refusedOverCard) askSendRefused.value = true
     recordTurnInProgressConflict(sendId, origin, reattached, refusedOverCard)
     return { reattached }
   }
 
-  // After a 5xx the server may still hold the card open, so show what it holds; a network error gives no answer.
-  async function reloadAfterRefusedSend(
-    threadAtSend: string,
-    generation: number
-  ): Promise<void> {
-    if (threadAtSend === 'new') return
-    const isCurrent = () =>
-      generation === loadGeneration &&
-      ownedGeneration === sessionGeneration &&
-      conversationStore.threadId === threadAtSend
-    await Promise.race([
-      hydrateFromServer(threadAtSend, isCurrent),
-      new Promise<void>((resolve) => setTimeout(resolve, RECONCILE_TIMEOUT_MS))
-    ])
-  }
-
   async function restoreAsksAfterRefusedSend({
-    origin,
     error,
     accepted,
     threadAtSend,
     generation,
     dismissedAskIds
   }: {
-    origin: PendingSendOrigin
     error: unknown
     accepted: boolean
     threadAtSend: string
@@ -2624,13 +2618,9 @@ export function useAgentSession(deps: AgentSessionDeps) {
     dismissedAskIds: string[]
   }): Promise<void> {
     if (serverRefusedSendOverCard(error, dismissedAskIds))
-      await reloadAfterRefusedSend(threadAtSend, generation)
-    if (
-      !accepted &&
-      refusedBeforeAcceptance(error) &&
-      conversationStore.isOriginOnScreen(origin)
-    )
-      conversationStore.restoreActiveAsks(dismissedAskIds)
+      await reloadRefusedThread(threadAtSend, generation)
+    if (!accepted && refusedBeforeAcceptance(error))
+      conversationStore.restoreAsks(dismissedAskIds, threadAtSend)
   }
 
   async function recoverFailedSend({
@@ -2653,6 +2643,7 @@ export function useAgentSession(deps: AgentSessionDeps) {
     dismissedAskIds: string[]
   }): Promise<false> {
     releaseDisownedWorkflow(sentContext, error)
+    const stop = conversationStore.getPendingSend(sendId)?.stopRequested
     let conflict: { reattached: boolean } | null = null
     if (isDeletedThreadOrigin(origin)) {
       conversationStore.takePendingSend(sendId)
@@ -2667,7 +2658,6 @@ export function useAgentSession(deps: AgentSessionDeps) {
       })
       if (conflict === null) {
         await restoreAsksAfterRefusedSend({
-          origin,
           error,
           accepted,
           threadAtSend,
@@ -2677,6 +2667,8 @@ export function useAgentSession(deps: AgentSessionDeps) {
         recordFailedPendingSend(sendId, origin, classifySendFailure(error))
       }
     }
+    if (stop?.stoppedTurnId !== undefined)
+      trackCommittedStop(captureStopMetadata(stop.stoppedTurnId, stop.method))
     reportRejectedSend(error, accepted, conflict?.reattached)
     return false
   }
@@ -3320,9 +3312,9 @@ export function useAgentSession(deps: AgentSessionDeps) {
   async function stopTurn(method?: AgentStopMethod): Promise<void> {
     const stopsPendingSend = conversationStore.markPendingSendStopped(
       conversationStore.currentOrigin(),
-      method
+      method,
+      conversationStore.activeMessageId ?? undefined
     )
-    // Stop the old turn now too in case the replacement is refused; the click counts once, on the pending stop.
     await stopActiveTurn(stopsPendingSend ? undefined : method)
   }
 
