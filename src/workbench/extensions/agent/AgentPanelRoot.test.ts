@@ -11533,9 +11533,12 @@ describe('AgentPanelRoot sending while a run card waits', () => {
     expect(
       await screen.findByText('Answer the card or press Stop first.')
     ).toBeVisible()
+    await nextTick()
     expect(useAgentPromptQueueStore().items.map((item) => item.text)).toEqual([
       'make it blue instead'
     ])
+    expect(useAgentPromptQueueStore().runningId).toBeNull()
+    expect(fetchRequests({ method: 'POST', url: /\/messages/ })).toHaveLength(1)
   })
 })
 

@@ -496,6 +496,7 @@ let sessionGeneration = 0
  */
 let rememberedWorkflowId: string | null = null
 const turnStartedAt = new Map<TurnId, number>()
+const stopCountedForEndedTurns = new Set<TurnId>()
 
 const CREDENTIAL_REFRESH_INTERVAL_MS = 4 * 60 * 1000
 
@@ -1784,6 +1785,7 @@ export function useAgentSession(deps: AgentSessionDeps) {
       if (stoppedGeneration !== sessionGeneration) return
       advanceLoadGeneration()
       turnStartedAt.clear()
+      stopCountedForEndedTurns.clear()
       skillTurnUsage.clear()
       conversationStore.abortActiveTurn()
       conversationStore.dropBackgroundTurns()
@@ -3327,8 +3329,6 @@ export function useAgentSession(deps: AgentSessionDeps) {
     )
   }
 
-  let stopCountedForEndedTurn: TurnId | null = null
-
   async function stopTurn(method?: AgentStopMethod): Promise<void> {
     const sendInFlight = conversationStore.markPendingSendStopped(
       conversationStore.currentOrigin(),
@@ -3355,8 +3355,8 @@ export function useAgentSession(deps: AgentSessionDeps) {
       trackCommittedStop(stopMetadata)
     } catch (error) {
       const endedBySend = sendInFlight && turnAlreadyEnded(error)
-      if (endedBySend && stopCountedForEndedTurn !== turnId) {
-        stopCountedForEndedTurn = turnId
+      if (endedBySend && !stopCountedForEndedTurns.has(turnId)) {
+        stopCountedForEndedTurns.add(turnId)
         trackCommittedStop(stopMetadata)
       }
       await handleStopFailure(error, turnId, endedBySend)
@@ -4178,6 +4178,7 @@ export function useAgentSession(deps: AgentSessionDeps) {
     event: Extract<AgentWsEvent, { type: 'agent_message_done' }>
   ): void {
     turnStartedAt.delete(toTurnId(event.data.message_id))
+    stopCountedForEndedTurns.delete(toTurnId(event.data.message_id))
     // Only a terminal event may hand the prompt back. A delta after Stop leaves
     // the turn live on the server, so exposing Edit there would let the resend
     // race the single-active-turn lock.
