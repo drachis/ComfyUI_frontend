@@ -3949,7 +3949,8 @@ describe('useAgentSession (v1 composition root)', () => {
         .mockResolvedValueOnce({ thread_id: 'th-1', message_id: 'msg-1' })
 
     const parkedOnApproval = async (
-      overrides: Partial<AgentRestClient> = {}
+      overrides: Partial<AgentRestClient> = {},
+      options: Partial<Parameters<typeof useAgentSession>[0]> = {}
     ) => {
       const answerAsk = vi.fn(async (): Promise<AgentAnswerAccepted> => ({
         status: 'answered',
@@ -3964,7 +3965,11 @@ describe('useAgentSession (v1 composition root)', () => {
         ...overrides
       })
       const events = fakeEvents()
-      const session = useAgentSession({ rest, events: events.source })
+      const session = useAgentSession({
+        rest,
+        events: events.source,
+        ...options
+      })
       session.start()
       events.status(true)
       await session.sendMessage('build it and run it')
@@ -4547,6 +4552,64 @@ describe('useAgentSession (v1 composition root)', () => {
       const postMessage = firstAccepted().mockReturnValueOnce(held)
       return { postMessage, refuse: (error: Error) => refuse(error) }
     }
+
+    it.for([
+      { name: 'a turn in progress', refusal: turnInProgress },
+      {
+        name: 'an unavailable model',
+        refusal: () =>
+          new AgentApiError('the requested model is not available', 422, {
+            code: 'model_unavailable',
+            error: 'the requested model is not available'
+          })
+      }
+    ])(
+      'reopens the card when a chat whose delete rolls back refused the send with $name',
+      async ({ refusal }) => {
+        const deleted = new Set<string>()
+        const { postMessage, refuse } = heldSend()
+        const { session } = await parkedOnApproval(
+          { postMessage, getMessages: waitingTurn('turn-1:call-1') },
+          {
+            isDeletedThread: (id) => deleted.has(id),
+            modelSelection: () => ({ model_id: 'm-1', option_id: 'fast' })
+          }
+        )
+
+        const sent = sendOverCard(session, 'actually, do this instead')
+        await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(2))
+        deleted.add('th-1')
+        session.newChat()
+        refuse(refusal())
+        expect(await sent).toBe(false)
+        deleted.delete('th-1')
+        await session.loadThread('th-1')
+
+        expectCardOpen()
+      }
+    )
+
+    it('creates no ask state for a deleted chat when its refused send reopens the card', async () => {
+      const deleted = new Set<string>()
+      const { postMessage, refuse } = heldSend()
+      const { session } = await parkedOnApproval(
+        { postMessage },
+        { isDeletedThread: (id) => deleted.has(id) }
+      )
+      const sent = sendOverCard(session, 'actually, do this instead')
+      await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(2))
+      deleted.add('th-1')
+      session.newChat()
+      useAgentConversationStore().discardAskState('th-1')
+      const set = vi.spyOn(Map.prototype, 'set')
+      try {
+        refuse(turnInProgress())
+        expect(await sent).toBe(false)
+        expect(set.mock.calls.filter(([key]) => key === 'th-1')).toEqual([])
+      } finally {
+        set.mockRestore()
+      }
+    })
 
     it('drops a run card another tab answered while the send was in flight', async () => {
       const { postMessage, refuse } = heldSend()

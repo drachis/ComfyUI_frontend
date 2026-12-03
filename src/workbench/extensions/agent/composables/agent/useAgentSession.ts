@@ -2809,6 +2809,7 @@ export function useAgentSession(deps: AgentSessionDeps) {
     let conflict: { reattached: boolean } | null = null
     if (isDeletedThreadOrigin(origin)) {
       conversationStore.takePendingSend(sendId)
+      conversationStore.restoreAsks(dismissedAskIds, threadAtSend)
     } else {
       conflict = await recoverTurnInProgress({
         sendId,
@@ -3151,6 +3152,7 @@ export function useAgentSession(deps: AgentSessionDeps) {
     postedWorkflowId: string | undefined
     workspaceIdAtSend: string | null
     modelSelectionAtSend: AgentModelSelection | undefined
+    dismissedAskIds: string[]
   }): Promise<{ ack: AgentTurnReceipt; postedInput: PostMessageInput } | null> {
     try {
       const ack = await postTurn(
@@ -3168,6 +3170,10 @@ export function useAgentSession(deps: AgentSessionDeps) {
       )
       if (isDeletedThreadOrigin(params.origin)) {
         conversationStore.takePendingSend(params.sendId)
+        conversationStore.restoreAsks(
+          params.dismissedAskIds,
+          params.threadAtSend
+        )
         return null
       }
       if (
@@ -3287,7 +3293,8 @@ export function useAgentSession(deps: AgentSessionDeps) {
         input,
         postedWorkflowId,
         workspaceIdAtSend,
-        modelSelectionAtSend
+        modelSelectionAtSend,
+        dismissedAskIds
       })
       if (!posted) return false
       accepted = true

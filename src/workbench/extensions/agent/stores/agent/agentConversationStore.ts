@@ -982,9 +982,9 @@ export const useAgentConversationStore = defineStore(
         mark
       )
       markTurnMessages(knownChats.get(owner)?.localTurns ?? [], mark)
-      const retired = retiredAsksFor(owner)
+      const retired = retiredAsks.get(owner)
       for (const askId of askIds) {
-        const resolution = retired.get(askId)?.resolution
+        const resolution = retired?.get(askId)?.resolution
         if (resolution) retireAsk(askId, resolution, owner)
       }
     }
