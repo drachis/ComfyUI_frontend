@@ -948,11 +948,11 @@ export const useAgentConversationStore = defineStore(
     function markActiveAsks(mark: AskMark): void {
       const slot = activeSlot.value
       if (!slot) return
-      const current = messages.value[slot.index].parts
-      const parts = markAskParts(current, mark)
-      if (parts === current) return
+      const current = messages.value[slot.index]
+      const marked = withAsksMarked(current, mark)
+      if (marked === current) return
       messages.value = messages.value.map((message, index) =>
-        index === slot.index ? { ...message, parts } : message
+        index === slot.index ? marked : message
       )
       slot.transport.markAsks(mark)
     }
@@ -1672,14 +1672,6 @@ export const useAgentConversationStore = defineStore(
         }
       }
       return updated
-    }
-
-    const stopCountedTurns = new Set<TurnId>()
-
-    function markStopCounted(turnId: TurnId): boolean {
-      if (stopCountedTurns.has(turnId)) return false
-      stopCountedTurns.add(turnId)
-      return true
     }
 
     function markPendingSendStopped(
@@ -3975,7 +3967,6 @@ export const useAgentConversationStore = defineStore(
       failPendingSend,
       retryPendingSend,
       markPendingSendStopped,
-      markStopCounted,
       takePendingSend,
       bindCertainBlankChatFailures,
       getPendingSend,
@@ -4018,6 +4009,7 @@ export const useAgentConversationStore = defineStore(
       retireAsk,
       dismissActiveAsks,
       restoreAsks,
+      activeTurnOwnsAsk,
       isAskRetired,
       isAskPermanentlyRetired,
       confirmAskPending,

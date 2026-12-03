@@ -2868,7 +2868,8 @@ function onComposerSend(
   if (
     sendDismissesAsk.value &&
     promptQueueStore.editingId === null &&
-    !promptQueueStore.hasWaiting
+    !promptQueueStore.hasWaiting &&
+    !isSending.value
   ) {
     void submitDraft(text, attachments, references).catch((error) =>
       reportError(error, {

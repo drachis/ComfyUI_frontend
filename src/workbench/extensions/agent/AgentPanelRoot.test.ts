@@ -336,6 +336,7 @@ import { useAgentPanelStore } from './stores/agent/agentPanelStore'
 import { useAgentComposerStore } from './stores/agent/agentComposerStore'
 import { useAgentOpenChatsStore } from './stores/agent/agentOpenChatsStore'
 import { useAgentPromptQueueStore } from './stores/agent/agentPromptQueueStore'
+import { useAgentSendGateStore } from './stores/agent/agentSendGateStore'
 import { useAgentWorkflowTabBindingStore } from './stores/agent/agentWorkflowTabBindingStore'
 import { createFakeAgentSocket } from './crdt/__fixtures__/agentSocket'
 import { createAgentEventSource } from './services/agent/agentEventSource'
@@ -12367,6 +12368,51 @@ describe('AgentPanelRoot sending while a run card waits', () => {
     expect(fetchRequests({ method: 'POST', url: /\/messages/ })).toHaveLength(1)
   })
 
+  it('queues a message sent while the first send over the card is still preparing', async () => {
+    const releaseListings: (() => void)[] = []
+    respondToFetch({}, () => json(200, {}))
+    respondToFetch({ method: 'POST', url: /\/messages/ }, () =>
+      json(202, { thread_id: 'th-1', message_id: 'turn-2' })
+    )
+    respondToFetch(
+      { method: 'GET', url: /\/workflows/ },
+      () =>
+        new Promise<Response>((resolve) => {
+          releaseListings.push(() =>
+            resolve(
+              json(200, {
+                data: [],
+                pagination: { offset: 0, limit: 100, total: 0, has_more: false }
+              })
+            )
+          )
+        })
+    )
+    showRunCard()
+    await typeInComposer('make it red instead')
+    const listingsBefore = fetchRequests({
+      method: 'GET',
+      url: /\/workflows/
+    }).length
+    await userEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await vi.waitFor(() =>
+      expect(
+        fetchRequests({ method: 'GET', url: /\/workflows/ }).length
+      ).toBeGreaterThan(listingsBefore)
+    )
+
+    await typeInComposer('make it blue instead')
+    await userEvent.click(screen.getByRole('button', { name: 'Send' }))
+
+    await vi.waitFor(() =>
+      expect(useAgentPromptQueueStore().items.map((item) => item.text)).toEqual(
+        ['make it blue instead']
+      )
+    )
+    expect(fetchRequests({ method: 'POST', url: /\/messages/ })).toHaveLength(0)
+    for (const release of releaseListings) release()
+  })
+
   it('queues a message sent while the reload after a refusal is still running', async () => {
     let answerReload = () => {}
     respondToFetch({}, () => json(200, {}))
@@ -12406,7 +12452,9 @@ describe('AgentPanelRoot sending while a run card waits', () => {
     expect(
       await screen.findByText('Answer the card or press Stop first.')
     ).toBeVisible()
-    await nextTick()
+    await vi.waitFor(() =>
+      expect(useAgentSendGateStore().isSending).toBe(false)
+    )
     expect(useAgentPromptQueueStore().items.map((item) => item.text)).toEqual([
       'make it blue instead'
     ])
