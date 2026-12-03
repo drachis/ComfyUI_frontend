@@ -619,6 +619,13 @@ function refusedBeforeAcceptance(error: unknown): boolean {
   )
 }
 
+function refusedForCertain(error: unknown, accepted: boolean): boolean {
+  return (
+    parseTurnInProgress(error) !== undefined ||
+    (!accepted && refusedBeforeAcceptance(error))
+  )
+}
+
 function serverRefusedSendOverCard(
   error: unknown,
   dismissedAskIds: string[]
@@ -2809,7 +2816,8 @@ export function useAgentSession(deps: AgentSessionDeps) {
     let conflict: { reattached: boolean } | null = null
     if (isDeletedThreadOrigin(origin)) {
       conversationStore.takePendingSend(sendId)
-      conversationStore.restoreAsks(dismissedAskIds, threadAtSend)
+      if (refusedForCertain(error, accepted))
+        conversationStore.restoreAsks(dismissedAskIds, threadAtSend)
     } else {
       conflict = await recoverTurnInProgress({
         sendId,

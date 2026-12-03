@@ -4553,63 +4553,123 @@ describe('useAgentSession (v1 composition root)', () => {
       return { postMessage, refuse: (error: Error) => refuse(error) }
     }
 
+    const modelUnavailable = () =>
+      new AgentApiError('the requested model is not available', 422, {
+        code: 'model_unavailable',
+        error: 'the requested model is not available'
+      })
+
+    async function sendOverCardWhileDeleting() {
+      const deleted = new Set<string>()
+      const { postMessage, refuse } = heldSend()
+      const parked = await parkedOnApproval(
+        { postMessage, getMessages: waitingTurn('turn-1:call-1') },
+        {
+          isDeletedThread: (id) => deleted.has(id),
+          modelSelection: () => ({ model_id: 'm-1', option_id: 'fast' })
+        }
+      )
+      const sent = sendOverCard(parked.session, 'actually, do this instead')
+      await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(2))
+      deleted.add('th-1')
+      parked.session.newChat()
+      return { ...parked, postMessage, refuse, sent, deleted }
+    }
+
     it.for([
-      { name: 'a turn in progress', refusal: turnInProgress },
+      { name: 'a turn in progress', refusal: turnInProgress, reopens: true },
       {
         name: 'an unavailable model',
+        refusal: modelUnavailable,
+        reopens: true
+      },
+      {
+        name: 'a gateway timeout',
         refusal: () =>
-          new AgentApiError('the requested model is not available', 422, {
-            code: 'model_unavailable',
-            error: 'the requested model is not available'
-          })
+          new AgentApiError('Gateway Timeout', 504, {
+            error: 'Gateway Timeout'
+          }),
+        reopens: false
+      },
+      {
+        name: 'a network failure',
+        refusal: () => new TypeError('Failed to fetch'),
+        reopens: false
+      },
+      {
+        name: 'an unreadable acknowledgement',
+        refusal: () =>
+          new AgentResponseUnreadableError(
+            new SyntaxError('Unexpected end of JSON input')
+          ),
+        reopens: false
       }
     ])(
-      'reopens the card when a chat whose delete rolls back refused the send with $name',
-      async ({ refusal }) => {
-        const deleted = new Set<string>()
-        const { postMessage, refuse } = heldSend()
-        const { session } = await parkedOnApproval(
-          { postMessage, getMessages: waitingTurn('turn-1:call-1') },
-          {
-            isDeletedThread: (id) => deleted.has(id),
-            modelSelection: () => ({ model_id: 'm-1', option_id: 'fast' })
-          }
-        )
+      'after a chat delete rolls back, the card is open: $reopens, when the send ended with $name',
+      async ({ refusal, reopens }) => {
+        const { session, postMessage, refuse, sent, deleted } =
+          await sendOverCardWhileDeleting()
 
-        const sent = sendOverCard(session, 'actually, do this instead')
-        await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(2))
-        deleted.add('th-1')
-        session.newChat()
         refuse(refusal())
         expect(await sent).toBe(false)
+        expect(postMessage).toHaveBeenCalledTimes(2)
         deleted.delete('th-1')
         await session.loadThread('th-1')
 
-        expectCardOpen()
+        if (reopens) expectCardOpen()
+        else expect(runCard()).toMatchObject({ dismissed: true })
       }
     )
 
-    it('creates no ask state for a deleted chat when its refused send reopens the card', async () => {
-      const deleted = new Set<string>()
-      const { postMessage, refuse } = heldSend()
-      const { session } = await parkedOnApproval(
-        { postMessage },
-        { isDeletedThread: (id) => deleted.has(id) }
-      )
-      const sent = sendOverCard(session, 'actually, do this instead')
-      await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(2))
-      deleted.add('th-1')
-      session.newChat()
-      useAgentConversationStore().discardAskState('th-1')
-      const set = vi.spyOn(Map.prototype, 'set')
-      try {
-        refuse(turnInProgress())
-        expect(await sent).toBe(false)
-        expect(set.mock.calls.filter(([key]) => key === 'th-1')).toEqual([])
-      } finally {
-        set.mockRestore()
+    it.for([
+      {
+        name: 'a turn in progress',
+        refusal: turnInProgress,
+        commitFirst: false
+      },
+      {
+        name: 'a turn in progress',
+        refusal: turnInProgress,
+        commitFirst: true
+      },
+      {
+        name: 'an unavailable model',
+        refusal: modelUnavailable,
+        commitFirst: false
+      },
+      {
+        name: 'an unavailable model',
+        refusal: modelUnavailable,
+        commitFirst: true
       }
-    })
+    ])(
+      'keeps nothing of a deleted chat when its send ended with $name (delete committed first: $commitFirst)',
+      async ({ refusal, commitFirst }) => {
+        const { session, refuse, sent } = await sendOverCardWhileDeleting()
+        const commitDelete = () => {
+          session.forgetChat('th-1')
+          session.discardThread('th-1')
+        }
+
+        if (commitFirst) commitDelete()
+        refuse(refusal())
+        expect(await sent).toBe(false)
+        if (!commitFirst) commitDelete()
+
+        const conversation = useAgentConversationStore()
+        expect(
+          conversation.liveTurns().filter((turn) => turn.threadId === 'th-1')
+        ).toEqual([])
+        expect(
+          conversation.hasPendingSendForOrigin({
+            kind: 'thread',
+            threadId: 'th-1'
+          })
+        ).toBe(false)
+        expect(conversation.pendingAskIds).not.toContain('turn-1:call-1')
+        expect(conversation.isKnownChat('th-1')).toBe(false)
+      }
+    )
 
     it('drops a run card another tab answered while the send was in flight', async () => {
       const { postMessage, refuse } = heldSend()
